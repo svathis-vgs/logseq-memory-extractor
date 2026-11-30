@@ -34,6 +34,13 @@ TYPE_MAP = {
 }
 MAX_ITEMS_PER_CATEGORY = 5
 
+# Provenance tiers (the user's verified / relayed / inferred rule). A page with
+# no evidence:: property predates 2026-11-30 and is of unknown provenance.
+EVIDENCE_LEVELS = ("verified", "relayed", "inferred")
+# A "verified" claim must carry a verbatim quote from the transcript at least
+# this long; otherwise it is downgraded to "inferred" at write time.
+MIN_QUOTE_CHARS = 12
+
 # Agent-neutral locations. The vault subdirectory and the shared home (index,
 # lock, installed scripts) are not tied to any one agent; Claude and Codex both
 # read and write the same paths. Each can be overridden by environment.
@@ -245,10 +252,10 @@ Analyze this Claude Code session transcript and extract reusable insights.
 Return ONLY valid JSON with this exact structure — no prose, no markdown fences:
 
 {
-  "patterns": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "reusable code approach or technique", "tags": ["tag1"]}],
-  "mistakes": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "what went wrong and how it was corrected", "tags": ["tag1"]}],
-  "decisions": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "the decision made and the reasoning behind it", "tags": ["tag1"]}],
-  "context": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "project-specific term, constraint, or fact", "tags": ["tag1"]}],
+  "patterns": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "reusable code approach or technique", "tags": ["tag1"], "evidence": "verified|relayed|inferred", "source": "where it came from", "quote": "verbatim transcript excerpt"}],
+  "mistakes": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "what went wrong and how it was corrected", "tags": ["tag1"], "evidence": "verified|relayed|inferred", "source": "where it came from", "quote": "verbatim transcript excerpt"}],
+  "decisions": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "the decision made and the reasoning behind it", "tags": ["tag1"], "evidence": "verified|relayed|inferred", "source": "where it came from", "quote": "verbatim transcript excerpt"}],
+  "context": [{"slug": "kebab-case-name", "summary": "one sentence", "detail": "project-specific term, constraint, or fact", "tags": ["tag1"], "evidence": "verified|relayed|inferred", "source": "where it came from", "quote": "verbatim transcript excerpt"}],
   "session_summary": "2-3 sentence overview of what was accomplished"
 }
 
@@ -263,6 +270,13 @@ Rules:
   line with the context/intro sentence, then each item as "\\n    - item text".
   Example: "When X happens:\\n    - First do Y\\n    - Then check Z\\n    - Finally verify W"
   For a single-paragraph explanation with no list, a plain string is fine.
+- Tier every item's evidence by how the session established it:
+    - "verified": the session itself checked a primary source (ran a command and saw the output, read the code, queried live data). Only use this when the transcript shows that check.
+    - "relayed": a secondhand source told us (Slack, Jira, Confluence, a doc, a colleague, a PR description, a code comment) and the session did not check it.
+    - "inferred": the assistant's or user's own reasoning, not directly checked.
+  When unsure, choose the weaker tier.
+- source: the primary source in a few words (a command, file:line, URL, ticket key, or "user statement"). Empty string if none.
+- quote: a short excerpt, copied character for character from the transcript below, that shows the evidence (command output, the user's words, a code line). 12-200 characters. Do not paraphrase. A "verified" item whose quote is not found verbatim in the transcript is automatically downgraded to "inferred". Empty string if there is no suitable excerpt.
 
 Transcript:
 """
@@ -295,8 +309,13 @@ def extraction_schema() -> dict:
                 "summary": {"type": "string"},
                 "detail": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "string", "enum": list(EVIDENCE_LEVELS)},
+                "source": {"type": "string"},
+                "quote": {"type": "string"},
             },
-            "required": ["slug", "summary", "detail", "tags"],
+            "required": [
+                "slug", "summary", "detail", "tags", "evidence", "source", "quote",
+            ],
         },
     }
     return {
@@ -517,12 +536,17 @@ def page_content(
     *,
     creator: str = "claude",
     today: date | None = None,
+    evidence: str | None = None,
+    source: str = "",
+    quote: str = "",
+    supersedes: list[str] | None = None,
 ) -> str:
     today_text = logseq_date(today)
     title = sanitize(title)
     summary = sanitize(summary)
     detail = sanitize(detail)
     tag_str = ", ".join(f"[[{tag}]]" for tag in tags) if tags else ""
+    provenance = provenance_properties(evidence, source, supersedes)
     lines = [
         f"title:: {title}",
         f"type:: {type_}",
@@ -536,6 +560,7 @@ def page_content(
         lines.append(f"model:: {logseq_links(models)}")
     if tag_str:
         lines.append(f"tags:: {tag_str}")
+    lines += provenance
     detail_lines = detail.split("\n")
     detail_block = [f"  - {detail_lines[0]}"] + detail_lines[1:]
     lines += [
@@ -544,8 +569,110 @@ def page_content(
         f"  - {summary}",
         "",
         "- ## Detail",
-    ] + detail_block + [""]
+    ] + detail_block
+    lines += evidence_block(quote)
+    lines.append("")
     return "\n".join(lines)
+
+
+# ── Provenance and supersession ────────────────────────────────────────────────
+
+def _one_line(text: str, limit: int = 200) -> str:
+    return " ".join(sanitize(str(text or "")).split())[:limit]
+
+
+def provenance_properties(
+    evidence: str | None, source: str = "", supersedes: list[str] | None = None
+) -> list[str]:
+    """status::/evidence::/source::/supersedes:: property lines for a new page."""
+    lines = ["status:: active"]
+    if evidence:
+        lines.append(f"evidence:: {evidence}")
+    src = _one_line(source)
+    if src:
+        lines.append(f"source:: {src}")
+    if supersedes:
+        lines.append("supersedes:: " + ", ".join(f"[[{t}]]" for t in supersedes))
+    return lines
+
+
+def evidence_block(quote: str) -> list[str]:
+    q = _one_line(quote, 300).replace('"', "'")
+    return ["", "- ## Evidence", f'  - "{q}"'] if q else []
+
+
+def _normalize_for_match(text: str) -> str:
+    text = (
+        text.replace("‘", "'").replace("’", "'")
+        .replace("“", '"').replace("”", '"')
+        .replace("—", "-").replace("–", "-")
+    )
+    return " ".join(text.split()).casefold()
+
+
+def ground_evidence(item: dict, transcript: str | None) -> tuple[str | None, str]:
+    """Return (evidence, quote) after checking the quote against the transcript.
+
+    Deterministic, no LLM: a quote is kept only if it appears verbatim
+    (whitespace, case and curly quotes normalised) in the transcript the
+    extractor saw. "verified" without a found quote becomes "inferred".
+    With transcript=None (manual MCP writes) the caller's values are trusted,
+    and a missing tier stays None (unknown) rather than being guessed.
+    """
+    evidence: str | None = str(item.get("evidence") or "").strip().lower()
+    if evidence not in EVIDENCE_LEVELS:
+        evidence = None if transcript is None else "inferred"
+    quote = str(item.get("quote") or "").strip().strip('"').strip()
+    if transcript is None:
+        return evidence, quote
+    found = len(quote) >= MIN_QUOTE_CHARS and _normalize_for_match(
+        quote
+    ) in _normalize_for_match(transcript)
+    if not found:
+        quote = ""
+        if evidence == "verified":
+            evidence = "inferred"
+    return evidence, quote
+
+
+def _property_block_end(lines: list[str]) -> int:
+    """Index of the first line after the leading key:: value property block."""
+    for i, line in enumerate(lines):
+        if not line.strip() or not re.match(r"^[A-Za-z][\w-]*::", line):
+            return i
+    return len(lines)
+
+
+def page_status(text: str) -> str:
+    for line in text.splitlines()[:30]:
+        if line.startswith("status::"):
+            return line.split("::", 1)[1].strip().lower()
+        if not line.strip():
+            break
+    return "active"
+
+
+def mark_superseded(path: Path, new_title: str, today: date | None = None) -> None:
+    """Set status:: superseded and superseded-by:: on an existing page."""
+    lines = path.read_text(errors="replace", encoding="utf-8").splitlines()
+    end = _property_block_end(lines)
+    props = [
+        line for line in lines[:end]
+        if not line.startswith(("status::", "superseded-by::", "last-updated::"))
+    ]
+    old_refs = [
+        line.split("::", 1)[1].strip()
+        for line in lines[:end] if line.startswith("superseded-by::")
+    ]
+    refs = ", ".join([r for r in old_refs if r] + [f"[[{new_title}]]"])
+    props += [
+        f"last-updated:: {logseq_date(today)}",
+        "status:: superseded",
+        f"superseded-by:: {refs}",
+    ]
+    path.write_text(
+        "\n".join(props + lines[end:]) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 def index_extract_text(path: Path) -> str:
@@ -784,8 +911,12 @@ def write_pages(
     today: date | None = None,
     index_path: Path | None = None,
     report: list | None = None,
+    transcript: str | None = None,
 ) -> list[str]:
     """Write insight pages; returns [[title]] links for the session page.
+
+    With transcript, each item's quote is checked verbatim against it (see
+    ground_evidence); unsupported "verified" claims are written as "inferred".
 
     With index_path, a note whose title+summary matches an existing page in
     the same category (cosine >= SEMANTIC_DEDUP_THRESHOLD) is appended to that
@@ -821,12 +952,13 @@ def write_pages(
             dest = subdir / f"{filename}.md"
             if find_slug_duplicate(subdir, f"{category}-", slug) is None:
                 summary = item.get("summary", "")
+                evidence, quote = ground_evidence(item, transcript)
                 text = embedding_text(title, summary)
                 match = semantic.find(subdir, text) if semantic is not None else None
                 if match is not None:
                     append_update(
                         match,
-                        summary,
+                        f"{summary} (evidence: {evidence})" if evidence else summary,
                         item.get("detail", ""),
                         session_title,
                         today=today,
@@ -846,6 +978,9 @@ def write_pages(
                     models=models,
                     creator=creator,
                     today=today,
+                    evidence=evidence,
+                    source=str(item.get("source") or ""),
+                    quote=quote,
                 )
                 dest.write_text(content.lstrip("\n"), encoding="utf-8", newline="\n")
                 new_paths.append(dest)
@@ -944,6 +1079,8 @@ def write_digest(pages_dir: Path, today: date | None = None) -> None:
                     if stripped.startswith("- "):
                         summary = stripped[2:].strip()
                         break
+            if metadata.get("status", "").lower() == "superseded":
+                continue
             date_str = metadata.get("date", "").strip("[[]]").replace("/", "-")
             title = metadata.get("title", path.stem)
             all_insights.append((date_str, category, title, summary))

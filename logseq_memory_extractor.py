@@ -211,7 +211,8 @@ def _update_vault_index(new_paths: list[Path]) -> None:
 
 
 def write_pages(insights: dict, project_name: str, session_id: str, session_slug: str, session_title: str,
-                models: list[str] | None = None, creator: str = "claude") -> list[str]:
+                models: list[str] | None = None, creator: str = "claude",
+                transcript: str | None = None) -> list[str]:
     """Write one page per insight. Returns list of [[namespace/links]]."""
     return shared.write_pages(
         insights,
@@ -225,6 +226,7 @@ def write_pages(insights: dict, project_name: str, session_id: str, session_slug
         creator=creator,
         today=date.today(),
         index_path=INDEX_PATH,
+        transcript=transcript,
     )
 
 
@@ -348,6 +350,7 @@ def _extract_and_write(
             session_slug,
             session_title,
             models,
+            transcript=transcript_text,
         )
         write_session(
             insights,

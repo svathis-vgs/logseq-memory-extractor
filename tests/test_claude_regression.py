@@ -39,10 +39,12 @@ def claude_entry(role, content, model=None, entry_type=None):
 
 class ClaudePromptContractTests(unittest.TestCase):
     def test_prompt_is_frozen(self):
-        self.assertEqual(len(extractor.EXTRACTION_PROMPT), 2095)
+        # Authorized change 2026-11-30: evidence/source/quote provenance fields
+        # (was 2095 chars, sha256 a2eaeb4b...642fe).
+        self.assertEqual(len(extractor.EXTRACTION_PROMPT), 3556)
         self.assertEqual(
             hashlib.sha256(extractor.EXTRACTION_PROMPT.encode()).hexdigest(),
-            "a2eaeb4b2bee9adb1baeed09b4efd843c1588c3824339ad966d59896807642fe",
+            "33783e5c0275e6e16fbe59349ec5e8554c0ee7a49a50dcfd3af691e9133c7739",
         )
 
     def test_call_claude_preserves_command_environment_and_schema(self):
@@ -277,6 +279,7 @@ session:: [[Session 2026-07-30 abcdef12 — demo]]
 creator:: [[claude]]
 model:: [[claude-sonnet-4-6]], [[claude-opus-4-7]]
 tags:: [[incident]], [[retry]]
+status:: active
 
 - ## Summary
   - Retry only after verification.

@@ -52,6 +52,21 @@ def linked_values(value: bytes) -> bytes:
     )
 
 
+PROVENANCE_JSON_FIELDS = (
+    ', "evidence": "verified|relayed|inferred", "source": "where it came from",'
+    ' "quote": "verbatim transcript excerpt"'
+)
+PROVENANCE_RULES_MARKER = "- Tier every item's evidence by how the session established it:"
+
+
+def current_prompt_from_baseline(prompt: str) -> tuple[str, str]:
+    """Authorized change 2026-11-30: provenance fields in each insight object
+    and a block of evidence rules appended before the transcript marker."""
+    expected = prompt.replace('"tags": ["tag1"]}]', '"tags": ["tag1"]' + PROVENANCE_JSON_FIELDS + "}]")
+    head, marker, tail = expected.partition("\n\nTranscript:\n")
+    return head, marker + tail
+
+
 def current_tree_from_baseline(tree: dict[str, bytes]) -> dict[str, bytes]:
     expected = {}
     page_roots = (
@@ -77,6 +92,10 @@ def current_tree_from_baseline(tree: dict[str, bytes]) -> dict[str, bytes]:
             expected[path] = content
             continue
         lines = content.splitlines(keepends=True)
+        # Authorized change 2026-11-30: insight pages (not sessions) end their
+        # property block with status:: active.
+        if not path.startswith("memory/sessions/"):
+            lines.insert(lines.index(b"\n"), b"status:: active\n")
         for index, line in enumerate(lines):
             if line.startswith(b"date:: "):
                 lines.insert(index + 1, b"last-updated:: " + line[len(b"date:: ") :])
@@ -104,7 +123,11 @@ class ClaudeDifferentialTests(unittest.TestCase):
                     "{malformed",
                 ]
             )
-            self.assertEqual(candidate.EXTRACTION_PROMPT, legacy.EXTRACTION_PROMPT)
+            head, tail = current_prompt_from_baseline(legacy.EXTRACTION_PROMPT)
+            self.assertTrue(candidate.EXTRACTION_PROMPT.startswith(head + "\n" + PROVENANCE_RULES_MARKER))
+            self.assertTrue(candidate.EXTRACTION_PROMPT.endswith(tail))
+            rules = candidate.EXTRACTION_PROMPT[len(head) + 1 : -len(tail)]
+            self.assertTrue(all(line.startswith(("- ", "  ")) for line in rules.splitlines()))
             self.assertEqual(
                 candidate.extract_conversation_title(raw),
                 legacy.extract_conversation_title(raw),

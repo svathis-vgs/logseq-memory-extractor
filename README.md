@@ -629,6 +629,24 @@ schema, `claude -p` invocation, transcript parsing, dedup decisions, digest and
 index input, diagnostics, existing MCP schemas, and all other rendered bytes
 remain protected.
 
+Authorized contract change (2026-11-30, provenance and supersession):
+
+- The extraction prompt and schema add `evidence` (`verified|relayed|inferred`),
+  `source` and `quote` to every insight, plus a block of tiering rules before
+  `Transcript:`. The differential test checks the prompt is the baseline with
+  exactly those insertions; the regression test pins the new length and hash.
+- Insight pages end their property block with `status:: active`, followed by
+  `evidence::`, `source::` and `supersedes::` when known, and an `## Evidence`
+  section holding the quote. Session pages are unchanged.
+- `write_pages(transcript=...)` checks each quote verbatim against the transcript
+  the model saw; a `verified` item whose quote is missing or not found is written
+  as `inferred`. No LLM is involved.
+- `write_insight` requires `evidence` and accepts `source` and `supersedes`.
+  Superseded pages get `status:: superseded` and `superseded-by::`; the retriever
+  multiplies their score by 0.85 and labels them, and the digest omits them.
+- Pages written before this change have no `evidence::` (unknown provenance) and
+  no `status::` (treated as active). They are not backfilled.
+
 When changing persistence behavior, add a failing regression test first and run
 the complete suite on Python 3.11 and the deployed Python 3.13 runtime. A
 Claude-visible mismatch beyond an explicitly authorized contract change blocks

@@ -42,9 +42,12 @@
         "tags": {
           "type": "array",
           "items": {"type": "string"}
-        }
+        },
+        "evidence": {"type": "string", "enum": ["verified", "relayed", "inferred"]},
+        "source": {"type": "string"},
+        "quote": {"type": "string"}
       },
-      "required": ["slug", "summary", "detail", "tags"]
+      "required": ["slug", "summary", "detail", "tags", "evidence", "source", "quote"]
     }
   }
 }

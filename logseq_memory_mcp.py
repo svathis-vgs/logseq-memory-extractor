@@ -352,9 +352,22 @@ def _write_insight_unlocked(
     project: str | None = None,
     session: str | None = None,
     force: bool = False,
+    evidence: str | None = None,
+    source: str = "",
+    supersedes: list[str] | None = None,
 ) -> str:
     if insight_type not in CATEGORIES:
         return f"Invalid type '{insight_type}'. Must be one of: {', '.join(sorted(CATEGORIES))}"
+    if evidence is not None and evidence not in shared.EVIDENCE_LEVELS:
+        return f"Invalid evidence '{evidence}'. Must be one of: {', '.join(shared.EVIDENCE_LEVELS)}"
+
+    # Resolve superseded pages up front so a typo fails before anything is written.
+    old_pages: list[Path] = []
+    for ref in supersedes or []:
+        found = _resolve_page(ref)
+        if found is None:
+            return f"Not written — supersedes target not found: {ref}"
+        old_pages.append(found)
 
     prefix = _TYPE_PREFIX[insight_type]
     slug = _make_slug(title)
@@ -371,14 +384,21 @@ def _write_insight_unlocked(
     )
 
     # Near-match dedup: exact slug, or the same first three slug words.
+    # A superseding page naturally resembles the page it replaces, so the
+    # dedup checks must not fold it into (or skip it because of) that page.
     existing = shared.find_slug_duplicate(subdir, prefix, slug)
-    if existing is not None:
+    if existing is not None and existing not in old_pages:
         return f"Skipped — similar page already exists: {existing.name}"
+    if existing is not None and existing == subdir / f"{prefix}{slug}.md":
+        return (
+            f"Not written — new title has the same file name as the page it "
+            f"supersedes ({existing.name}); choose a different title."
+        )
 
     # Same meaning, different wording: fold into the existing page instead of
     # adding a near-duplicate file. force=true writes a separate page anyway.
     type_label = _TYPE_LABEL[insight_type]
-    if not force:
+    if not force and not old_pages:
         match = shared.SemanticIndex(INDEX_PATH).find(
             subdir, shared.embedding_text(f"{type_label}: {title}", summary)
         )
@@ -425,7 +445,13 @@ def _write_insight_unlocked(
         f"creator:: {shared.logseq_link('claude')}\n"
         f"model:: {shared.logseq_links([_sanitize(model)])}\n"
         f"tags:: {tags_str}\n"
-        f"\n"
+        + "".join(
+            f"{line}\n"
+            for line in shared.provenance_properties(
+                evidence, source, [shared.page_title(p) for p in old_pages]
+            )
+        )
+        + f"\n"
         f"- ## Summary\n"
         f"  - {summary_safe}\n"
         f"\n"
@@ -433,14 +459,41 @@ def _write_insight_unlocked(
         f"{_format_detail(detail_safe)}\n"
     )
     filepath.write_text(content, encoding="utf-8", newline="\n")
+    new_title = f"{type_label}: {title_safe}"
+    for old in old_pages:
+        shared.mark_superseded(old, new_title)
     shared.update_vault_index([filepath], INDEX_PATH)
     if not session:
         _MANUAL_WRITES.setdefault(insight_type, []).append(filepath)
 
+    note = "".join(f"\nMarked superseded: {p}" for p in old_pages)
     verify_issues = _verify_page(filepath)
     if verify_issues:
-        return f"Written: {filepath}\n⚠️ Post-write issues: {'; '.join(verify_issues)}"
-    return f"Written: {filepath}"
+        return f"Written: {filepath}{note}\n⚠️ Post-write issues: {'; '.join(verify_issues)}"
+    return f"Written: {filepath}{note}"
+
+
+def _resolve_page(ref: str) -> Path | None:
+    """Find a vault insight page by path, file name (with or without .md), or title."""
+    ref = ref.strip().strip("[]").strip()
+    root = shared.memory_root(LOGSEQ_PAGES_DIR)
+    p = Path(ref).expanduser()
+    if p.is_absolute():
+        try:
+            p.resolve().relative_to(root.resolve())
+        except ValueError:
+            return None
+        return p if p.is_file() else None
+    name = ref if ref.endswith(".md") else f"{ref}.md"
+    for category in CATEGORIES:
+        candidate = root / category / name
+        if candidate.is_file():
+            return candidate
+    for category in CATEGORIES:
+        candidate = root / category / f"{_TYPE_PREFIX[category]}{_make_slug(ref.split(':', 1)[-1])}.md"
+        if candidate.is_file() and shared.page_title(candidate) == ref:
+            return candidate
+    return None
 
 
 def _write_insight(
@@ -453,6 +506,9 @@ def _write_insight(
     project: str | None = None,
     session: str | None = None,
     force: bool = False,
+    evidence: str | None = None,
+    source: str = "",
+    supersedes: list[str] | None = None,
 ) -> str:
     """Preserve the existing Claude MCP writer while serializing vault writes."""
     with shared.vault_lock():
@@ -466,6 +522,9 @@ def _write_insight(
             project,
             session,
             force,
+            evidence,
+            source,
+            supersedes,
         )
 
 
@@ -478,8 +537,12 @@ def _write_codex_insight(
     models: list[str],
     tags: list[str] | None = None,
     project: str | None = None,
+    evidence: str | None = None,
+    source: str = "",
 ) -> str:
     """Write one Codex insight through Claude's automatic page contract."""
+    if evidence is not None and evidence not in shared.EVIDENCE_LEVELS:
+        return f"Invalid evidence '{evidence}'. Must be one of: {', '.join(shared.EVIDENCE_LEVELS)}"
     if insight_type not in CATEGORIES:
         return (
             f"Invalid type '{insight_type}'. Must be one of: "
@@ -501,6 +564,8 @@ def _write_codex_insight(
         "summary": summary,
         "detail": detail,
         "tags": tags or [],
+        "evidence": evidence,
+        "source": source,
     }
     category = insight_type.rstrip("s")
     subdir = shared.memory_root(LOGSEQ_PAGES_DIR) / insight_type
@@ -688,8 +753,39 @@ async def serve() -> None:
                                 "a distinct, unrelated insight."
                             ),
                         },
+                        "evidence": {
+                            "type": "string",
+                            "enum": ["verified", "relayed", "inferred"],
+                            "description": (
+                                "How the claim was established. verified = checked a "
+                                "primary source this session (command output, code, live "
+                                "data); relayed = secondhand (Slack, Jira, Confluence, docs, "
+                                "a person, a code comment) and not checked; inferred = "
+                                "reasoning. When unsure, pick the weaker tier."
+                            ),
+                        },
+                        "source": {
+                            "type": "string",
+                            "description": (
+                                "The primary source in a few words: command, file:line, "
+                                "URL, ticket key, or 'user statement'."
+                            ),
+                        },
+                        "supersedes": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Vault pages this insight replaces (file name such as "
+                                "'decision-foo.md', absolute path, or exact title). Each is "
+                                "marked status:: superseded with superseded-by:: pointing "
+                                "here, and is then down-ranked by retrieval and dropped from "
+                                "the digest. Use when a decision is reversed or a fact "
+                                "turns out wrong or stale; this bypasses the similarity "
+                                "fold-in that would otherwise append to the old page."
+                            ),
+                        },
                     },
-                    "required": ["type", "title", "summary", "detail", "model"],
+                    "required": ["type", "title", "summary", "detail", "model", "evidence"],
                 },
             ),
             types.Tool(
@@ -790,6 +886,18 @@ async def serve() -> None:
                             "type": "string",
                             "description": "Project name (default: VGS)",
                         },
+                        "evidence": {
+                            "type": "string",
+                            "enum": ["verified", "relayed", "inferred"],
+                            "description": (
+                                "verified = checked a primary source this session; "
+                                "relayed = secondhand and unchecked; inferred = reasoning."
+                            ),
+                        },
+                        "source": {
+                            "type": "string",
+                            "description": "Primary source: command, file:line, URL, ticket key.",
+                        },
                     },
                     "required": [
                         "type",
@@ -837,6 +945,9 @@ async def serve() -> None:
                 tags=arguments.get("tags"),
                 project=arguments.get("project"),
                 force=bool(arguments.get("force", False)),
+                evidence=arguments.get("evidence"),
+                source=arguments.get("source") or "",
+                supersedes=arguments.get("supersedes"),
             )
             skipped = result.startswith("Skipped") or result.startswith("Held")
             icon = "⏭️" if skipped else "✍️"
@@ -853,6 +964,8 @@ async def serve() -> None:
                 models=arguments["models"],
                 tags=arguments.get("tags"),
                 project=arguments.get("project"),
+                evidence=arguments.get("evidence"),
+                source=arguments.get("source") or "",
             )
             skipped = result.startswith("Skipped")
             icon = "⏭️" if skipped else "✍️"

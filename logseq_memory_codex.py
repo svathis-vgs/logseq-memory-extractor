@@ -384,6 +384,7 @@ def _persist(job: dict, insights: dict) -> Path:
             creator="codex",
             today=started_on,
             index_path=index_path(),
+            transcript=str(job.get("transcript", "")),
         )
         shared.write_session(
             insights,

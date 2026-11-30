@@ -28,6 +28,10 @@ MODEL_NAME = "all-MiniLM-L6-v2"
 TOP_K = 5
 MIN_SCORE = 0.38   # cosine similarity floor — results below this are noise
 MAX_FILE_CHARS = 600  # chars per result (TOP_K * 600 keeps injection near 3k chars)
+# status:: superseded pages stay retrievable (the history is useful) but rank
+# below current pages: their score is multiplied by this before the top-K cut.
+SUPERSEDED_PENALTY = 0.85
+CANDIDATE_POOL = TOP_K * 4
 
 
 def retrieve(query: str) -> list[dict]:
@@ -52,7 +56,7 @@ def retrieve(query: str) -> list[dict]:
 
     # Pre-normalised embeddings: dot product == cosine similarity
     scores = embeddings @ query_vec
-    top_indices = scores.argsort()[::-1][:TOP_K]
+    top_indices = scores.argsort()[::-1][:CANDIDATE_POOL]
 
     results = []
     for idx in top_indices:
@@ -60,13 +64,22 @@ def retrieve(query: str) -> list[dict]:
         if score < MIN_SCORE:
             break
         p = Path(str(paths[idx]))
-        if p.exists():
-            results.append({
-                "path": p,
-                "score": score,
-                "content": p.read_text(errors="replace", encoding="utf-8")[:MAX_FILE_CHARS],
-            })
-    return results
+        if not p.exists():
+            continue
+        text = p.read_text(errors="replace", encoding="utf-8")
+        superseded = shared.page_status(text) == "superseded"
+        if superseded:
+            score *= SUPERSEDED_PENALTY
+            if score < MIN_SCORE:
+                continue
+        results.append({
+            "path": p,
+            "score": score,
+            "superseded": superseded,
+            "content": text[:MAX_FILE_CHARS],
+        })
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:TOP_K]
 
 
 def main() -> None:
@@ -123,7 +136,8 @@ def main() -> None:
     for r in results:
         title = extract_title(r["content"], r["path"].stem)
         pct = int(r["score"] * 100)
-        lines.append(f"### {title} ({pct}% match) <!-- path:{r['path']} -->\n")
+        flag = " [SUPERSEDED — see superseded-by, do not act on this]" if r["superseded"] else ""
+        lines.append(f"### {title} ({pct}% match){flag} <!-- path:{r['path']} -->\n")
         lines.append(r["content"])
         lines.append("")
 
