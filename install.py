@@ -49,6 +49,7 @@ SCRIPTS = (
     "logseq_memory_mcp.py",
     "logseq_memory_migrate_links.py",
     "logseq_memory_codex.py",
+    "logseq_memory_lint.py",
     "codex_extraction_schema.json",
 )
 DEPENDENCIES = ("sentence-transformers", "numpy", "mcp")

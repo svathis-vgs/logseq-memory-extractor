@@ -134,7 +134,7 @@ The steps below describe the same setup done by hand.
 mkdir -p ~/.logseq-memory/bin
 for f in logseq_memory_shared.py logseq_memory_extractor.py logseq_memory_index.py \
          logseq_memory_retriever.py logseq_memory_mcp.py logseq_memory_migrate_links.py \
-         logseq_memory_codex.py codex_extraction_schema.json; do
+         logseq_memory_codex.py logseq_memory_lint.py codex_extraction_schema.json; do
   curl -o ~/.logseq-memory/bin/$f \
     https://raw.githubusercontent.com/svathis-vgs/logseq-memory-extractor/main/$f
 done
@@ -347,8 +347,9 @@ writer and, on macOS only, fires notifications (via `osascript`) on key events:
 |------|-------------|--------------|
 | `search_vault(query, top_k, category)` | Semantic search with staleness labels (fresh/aging/stale/abandoned) | `🔍 search_vault — N match(es)` or no-match |
 | `read_page(path)` | Read a file inside the Logseq graph (`pages/`, `journals/`, ...); other paths are refused | — |
-| `write_insight(type, title, summary, detail, model, tags, project, force)` | Write with compose-time sanitization, post-write verification, semantic append, and a burst guard (see [Accumulation controls](#accumulation-controls)). `project` defaults to `VGS`; the page's `session::` is `Session <date> — manual` | `✍️ write_insight — <title>` (or `⏭️` if dedup/burst-held) |
+| `write_insight(type, title, summary, detail, model, evidence, source, supersedes, tags, project, force)` | Write with compose-time sanitization, post-write verification, structural checks on the new page, semantic append, and a burst guard (see [Accumulation controls](#accumulation-controls)). `project` defaults to `VGS`; the page's `session::` is `Session <date> — manual` | `✍️ write_insight — <title>` (or `⏭️` if dedup/burst-held) |
 | `list_recent(category, limit)` | Browse recently modified pages | — |
+| `lint_structure(limit, max_age_days)` | Report-only structural checks (see [Vault health](#vault-health)) | `🔍 lint_structure — N findings` |
 | `lint_vault(category, limit)` | Scan for Logseq format violations (phantom tags, broken backticks, bad properties) | `🔍 lint_vault — N files with issues` |
 | `write_codex_insight(type, title, summary, detail, session, models, tags, project)` | Write a Codex insight with original-model provenance using the automatic Claude page contract | `✍️ write_codex_insight — <title>` (or `⏭️` if dedup skipped) |
 
@@ -443,6 +444,25 @@ Before this was unified, `page_content()` didn't sanitize at all — every Stop 
 Run periodically or after bulk imports to catch format issues before they create phantom pages in Logseq.
 
 `limit` only caps how many findings are *returned* — the scan itself always covers every file in scope, so `scanned` and `findings_count` are always the true totals. (Earlier versions stopped scanning as soon as `limit` findings were hit, silently leaving the rest of the vault unchecked while still reporting a `scanned` count that looked complete.) A response with more findings than `limit` says so and tells you to raise it.
+
+**Structural lint** — `logseq_memory_lint.py` (CLI, and the `lint_structure` MCP
+tool) checks what pages claim and how they relate, with no LLM. It never edits
+pages:
+- `dangling-link`: a `[[Pattern|Mistake|Decision|Context: ...]]` link names no existing page
+- `missing-provenance`, `bad-property`, `verified-without-source`, `superseded-without-target`: `evidence::`/`status::` problems on pages written from 2026-11-30
+- `overlapping-decisions`: two active decisions in one project with embedding cosine at or above 0.88. Merge them if they agree; supersede the outdated one if they disagree
+- `stale-context` (opt-in, `--max-age-days N`): active context pages not updated for N days
+
+`write_insight` runs the per-page checks on the page it just wrote and appends
+any findings to its result. On the 2026-11-30 vault (8,849 pages) the defaults
+reported 9 dangling links, 6 pages missing provenance and 23 overlapping decision
+pairs; stale-context at 90 days would have listed 1,586 pages, so it is off by
+default.
+
+```sh
+python3 ~/.logseq-memory/bin/logseq_memory_lint.py            # exit 1 when there are findings
+python3 ~/.logseq-memory/bin/logseq_memory_lint.py --json --limit 500
+```
 
 ## Vault structure
 

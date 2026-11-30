@@ -41,6 +41,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import logseq_memory_shared as shared  # also switches HF offline when the model is cached
+import logseq_memory_lint as structure_lint
 
 
 def _notify(title: str, message: str) -> None:
@@ -468,6 +469,12 @@ def _write_insight_unlocked(
 
     note = "".join(f"\nMarked superseded: {p}" for p in old_pages)
     verify_issues = _verify_page(filepath)
+    try:
+        structure = structure_lint.page_findings_for(filepath, LOGSEQ_PAGES_DIR)
+    except Exception:  # lint must never fail a write that already succeeded
+        structure = []
+    if structure:
+        note += "\n⚠️ Structure: " + "; ".join(f"[{f.check}] {f.message}" for f in structure)
     if verify_issues:
         return f"Written: {filepath}{note}\n⚠️ Post-write issues: {'; '.join(verify_issues)}"
     return f"Written: {filepath}{note}"
@@ -837,6 +844,34 @@ async def serve() -> None:
                 },
             ),
             types.Tool(
+                name="lint_structure",
+                description=(
+                    "Report-only structural check of vault content, no LLM: dangling "
+                    "[[Pattern/Mistake/Decision/Context: ...]] links, pages missing or "
+                    "misusing evidence::/status::, verified claims without source::, "
+                    "superseded pages without superseded-by::, active decisions in one "
+                    "project that are semantically close (candidates to supersede), and "
+                    "active context pages not updated for max_age_days."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "default": structure_lint.DEFAULT_LIMIT,
+                            "description": "Maximum findings returned; counts always cover the whole vault.",
+                        },
+                        "max_age_days": {
+                            "type": "integer",
+                            "description": (
+                                "Optional. Also report active context pages not updated "
+                                "for this many days (off when omitted; 90 days flags ~1,600 pages)."
+                            ),
+                        },
+                    },
+                },
+            ),
+            types.Tool(
                 name="write_codex_insight",
                 description=(
                     "Create one Codex-authored insight using the automatic Claude "
@@ -1015,6 +1050,18 @@ async def serve() -> None:
                     text = "\n".join(lines)
             _notify("🔍 Logseq Vault", f"lint_vault — {results[0].get('findings_count', '?')} files with issues")
             return [types.TextContent(type="text", text=text)]
+
+        elif name == "lint_structure":
+            report = structure_lint.lint_structure(
+                LOGSEQ_PAGES_DIR,
+                INDEX_PATH,
+                max_age_days=(
+                    int(arguments["max_age_days"]) if arguments.get("max_age_days") is not None else None
+                ),
+                limit=int(arguments.get("limit", structure_lint.DEFAULT_LIMIT)),
+            )
+            _notify("🔍 Logseq Vault", f"lint_structure — {sum(report['counts'].values())} findings")
+            return [types.TextContent(type="text", text=structure_lint.format_report(report))]
 
         return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
 
