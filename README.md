@@ -9,6 +9,7 @@ contracts are reused by Codex and protected by regression tests.
 | `logseq_memory_extractor.py` | Stop | Extracts insights from the session transcript and writes them as Logseq pages |
 | `logseq_memory_index.py` | (one-time CLI) | Builds the semantic search index over the four insight categories (not sessions) |
 | `logseq_memory_retriever.py` | UserPromptSubmit | Retrieves the most relevant vault pages for each new prompt |
+| `logseq_memory_hot.py` | SessionStart | Injects a short hot note: your focus, recent sessions, latest active decisions |
 | `logseq_memory_mcp.py` | MCP server | On-demand search, read, and write access mid-conversation |
 | `logseq_memory_shared.py` | Shared library | Frozen prompt, transcript, rendering, dedup, index, digest, and write-lock behavior |
 | `logseq_memory_codex.py` | Codex SessionEnd | Queues and processes Codex task extraction |
@@ -134,7 +135,8 @@ The steps below describe the same setup done by hand.
 mkdir -p ~/.logseq-memory/bin
 for f in logseq_memory_shared.py logseq_memory_extractor.py logseq_memory_index.py \
          logseq_memory_retriever.py logseq_memory_mcp.py logseq_memory_migrate_links.py \
-         logseq_memory_codex.py logseq_memory_lint.py codex_extraction_schema.json; do
+         logseq_memory_codex.py logseq_memory_lint.py logseq_memory_hot.py \
+         codex_extraction_schema.json; do
   curl -o ~/.logseq-memory/bin/$f \
     https://raw.githubusercontent.com/svathis-vgs/logseq-memory-extractor/main/$f
 done
@@ -190,6 +192,11 @@ the local cache, and the scripts locate their install from `bin/`:
       {"matcher": "", "hooks": [{"type": "command", "command": "PY",
         "args": ["/Users/YOU/.logseq-memory/bin/logseq_memory_retriever.py"],
         "timeout": 10}]}
+    ],
+    "SessionStart": [
+      {"matcher": "", "hooks": [{"type": "command", "command": "PY",
+        "args": ["/Users/YOU/.logseq-memory/bin/logseq_memory_hot.py"],
+        "timeout": 5}]}
     ]
   }
 }
@@ -392,6 +399,25 @@ The MCP server complements this with on-demand targeted queries mid-conversation
 **Latency:** ~600–900 ms per message (model load from disk cache: ~500 ms; encode + search: <50 ms). The model is never downloaded at query time — only at index build time.
 
 **Fallback:** If the index hasn't been built or `sentence-transformers` is not installed, the hook exits silently without affecting the session.
+
+## Session-start hot note
+
+The digest only helps if the agent remembers to read it. The `SessionStart`
+hook (`logseq_memory_hot.py`) puts a few lines in front of every session,
+including resumed, cleared and compacted ones, with no LLM and no index:
+
+- **Focus**: the first 12 lines of `memory/hot.md`, if you keep one. Nothing
+  generates it; write your current focus and open questions there by hand.
+- **Recent sessions**: the 5 newest session pages, first sentence of each
+  summary. A session that spans several days is listed once.
+- **Latest active decisions**: the 3 newest decisions that are not
+  `status:: superseded` (picked from the 30 most recently modified files).
+
+It is built from the pages at session start, so writes from Claude, Codex and
+the MCP server all show up, and no extraction output changes. It takes well
+under a second, prints plain text (which Claude Code and Codex both add to the
+context), skips the extractor's own `claude -p` run, and exits 0 on any error.
+The digest stays as the longer reference.
 
 ## Accumulation controls
 

@@ -25,6 +25,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__LOGSEQ_PYTHON__ __LOGSEQ_BIN__/logseq_memory_hot.py",
+            "timeout": 5,
+            "statusMessage": "Loading Logseq hot note"
+          }
+        ]
+      }
     ]
   }
 }

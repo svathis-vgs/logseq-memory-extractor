@@ -163,9 +163,9 @@ class InstallerTests(unittest.TestCase):
         self.installer.install_codex()
         data = self.read_json(hooks_path)
         self.assertEqual(data["hooks"]["Stop"][0]["hooks"][0]["command"], "unrelated")
-        commands = [h["command"] for e in ("SessionEnd", "UserPromptSubmit")
+        commands = [h["command"] for e in ("SessionEnd", "UserPromptSubmit", "SessionStart")
                     for g in data["hooks"][e] for h in g["hooks"]]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 3)
         for command in commands:
             self.assertNotIn("__LOGSEQ", command)
             self.assertIn(str(self.home / ".logseq-memory" / "bin"), command)

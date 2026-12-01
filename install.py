@@ -13,11 +13,11 @@ What it does (each step is idempotent, every edited file is backed up first):
    sentence-transformers, numpy and mcp, and caches the embedding model.
 3. Creates <vault>/memory/ and builds the semantic index.
 4. For each agent that is present (or forced with --claude / --codex):
-   - Claude Code: Stop + UserPromptSubmit hooks and the logseq-vault MCP
+   - Claude Code: Stop + UserPromptSubmit + SessionStart hooks and the logseq-vault MCP
      server in ~/.claude/settings.json (plus the Claude Desktop config when
      the app is installed), and a managed instructions block in
      ~/.claude/CLAUDE.md.
-   - Codex: SessionEnd + UserPromptSubmit hooks in ~/.codex/hooks.json,
+   - Codex: SessionEnd + UserPromptSubmit + SessionStart hooks in ~/.codex/hooks.json,
      the logseq_vault MCP server and features.hooks in ~/.codex/config.toml,
      the $extract-memory skill, and a managed block in ~/.codex/AGENTS.md.
 
@@ -50,6 +50,7 @@ SCRIPTS = (
     "logseq_memory_migrate_links.py",
     "logseq_memory_codex.py",
     "logseq_memory_lint.py",
+    "logseq_memory_hot.py",
     "codex_extraction_schema.json",
 )
 DEPENDENCIES = ("sentence-transformers", "numpy", "mcp")
@@ -245,6 +246,12 @@ class Installer:
                 "args": [str(self.bin / "logseq_memory_retriever.py")],
                 "timeout": 10,
             },
+            "SessionStart": {
+                "type": "command",
+                "command": str(self.python),
+                "args": [str(self.bin / "logseq_memory_hot.py")],
+                "timeout": 5,
+            },
         }
         for event, hook in wanted.items():
             groups = self._drop_memory_hooks(hooks.get(event, []))
@@ -382,6 +389,8 @@ class Installer:
             "  system reminder. Check those matches before acting.",
             f"- Read `{root}/digest.md` once at the start of each session for recent",
             "  context; do not re-read it every turn.",
+            "- A session-start hook injects a short hot note: recent sessions, the",
+            f"  latest active decisions, and your own focus from `{root}/hot.md`.",
         ]
 
     def _claude_block(self) -> str:
