@@ -1,0 +1,4 @@
+interface:
+  display_name: "Vault Review"
+  short_description: "Report-only health check of the Logseq vault"
+  default_prompt: "Use $vault-review to review the Logseq vault for the last 7 days."

@@ -51,8 +51,11 @@ SCRIPTS = (
     "logseq_memory_codex.py",
     "logseq_memory_lint.py",
     "logseq_memory_hot.py",
+    "logseq_memory_review.py",
     "codex_extraction_schema.json",
 )
+CODEX_SKILLS = ("extract-memory", "vault-review")
+CLAUDE_COMMANDS = ("vault-review.md",)
 DEPENDENCIES = ("sentence-transformers", "numpy", "mcp")
 MODEL_NAME = "all-MiniLM-L6-v2"
 CATEGORIES = ("patterns", "mistakes", "decisions", "context", "sessions")
@@ -295,6 +298,14 @@ class Installer:
         if desktop:
             data = self.desktop_settings(self._load_json(self.desktop_config), remove)
             self._write(self.desktop_config, json.dumps(data, indent=2) + "\n")
+        for command in CLAUDE_COMMANDS:
+            dst = self.claude_dir / "commands" / command
+            if remove:
+                if dst.exists() and not self.dry_run:
+                    dst.unlink()
+                    self.out(f"  removed {dst}")
+            else:
+                self._write(dst, (REPO / "claude" / "commands" / command).read_text(encoding="utf-8"))
         self._instructions(self.claude_dir / "CLAUDE.md", self._claude_block(), remove)
 
     # ----------------------------------------------------------------- codex
@@ -364,15 +375,16 @@ class Installer:
         config = self.codex_dir / "config.toml"
         current = config.read_text(encoding="utf-8") if config.exists() else ""
         self._write(config, self.codex_config(current, remove))
-        skill_src = REPO / "codex" / "skills" / "extract-memory"
-        skill_dst = self.codex_dir / "skills" / "extract-memory"
-        if remove:
-            if skill_dst.exists() and not self.dry_run:
-                shutil.rmtree(skill_dst)
-                self.out(f"  removed {skill_dst}")
-        else:
-            for src in sorted(p for p in skill_src.rglob("*") if p.is_file()):
-                self._write(skill_dst / src.relative_to(skill_src), self._fill(src.read_text(encoding="utf-8")))
+        for skill in CODEX_SKILLS:
+            skill_src = REPO / "codex" / "skills" / skill
+            skill_dst = self.codex_dir / "skills" / skill
+            if remove:
+                if skill_dst.exists() and not self.dry_run:
+                    shutil.rmtree(skill_dst)
+                    self.out(f"  removed {skill_dst}")
+            else:
+                for src in sorted(p for p in skill_src.rglob("*") if p.is_file()):
+                    self._write(skill_dst / src.relative_to(skill_src), self._fill(src.read_text(encoding="utf-8")))
         self._instructions(self.codex_dir / "AGENTS.md", self._codex_block(), remove)
 
     # ---------------------------------------------------------- instructions

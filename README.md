@@ -135,7 +135,7 @@ The steps below describe the same setup done by hand.
 mkdir -p ~/.logseq-memory/bin
 for f in logseq_memory_shared.py logseq_memory_extractor.py logseq_memory_index.py \
          logseq_memory_retriever.py logseq_memory_mcp.py logseq_memory_migrate_links.py \
-         logseq_memory_codex.py logseq_memory_lint.py logseq_memory_hot.py \
+         logseq_memory_codex.py logseq_memory_lint.py logseq_memory_hot.py logseq_memory_review.py \
          codex_extraction_schema.json; do
   curl -o ~/.logseq-memory/bin/$f \
     https://raw.githubusercontent.com/svathis-vgs/logseq-memory-extractor/main/$f
@@ -357,6 +357,7 @@ writer and, on macOS only, fires notifications (via `osascript`) on key events:
 | `write_insight(type, title, summary, detail, model, evidence, source, supersedes, tags, project, force)` | Write with compose-time sanitization, post-write verification, structural checks on the new page, semantic append, and a burst guard (see [Accumulation controls](#accumulation-controls)). `project` defaults to `VGS`; the page's `session::` is `Session <date> — manual` | `✍️ write_insight — <title>` (or `⏭️` if dedup/burst-held) |
 | `list_recent(category, limit)` | Browse recently modified pages | — |
 | `lint_structure(limit, max_age_days)` | Report-only structural checks (see [Vault health](#vault-health)) | `🔍 lint_structure — N findings` |
+| `vault_review(days, stale_days, limit)` | Report-only periodic review: activity, evidence mix, extraction runs, structure, stale context, totals (see [Vault health](#vault-health)) | `🔍 vault_review` |
 | `lint_vault(category, limit)` | Scan for Logseq format violations (phantom tags, broken backticks, bad properties) | `🔍 lint_vault — N files with issues` |
 | `write_codex_insight(type, title, summary, detail, session, models, tags, project)` | Write a Codex insight with original-model provenance using the automatic Claude page contract | `✍️ write_codex_insight — <title>` (or `⏭️` if dedup skipped) |
 
@@ -488,6 +489,27 @@ default.
 ```sh
 python3 ~/.logseq-memory/bin/logseq_memory_lint.py            # exit 1 when there are findings
 python3 ~/.logseq-memory/bin/logseq_memory_lint.py --json --limit 500
+```
+
+**Periodic review** — `/vault-review [days]` in Claude Code, `$vault-review` in
+Codex. Both call the `vault_review` MCP tool (`logseq_memory_review.py`, also a
+CLI), which reports in one page, deterministically and without changing
+anything:
+
+- pages written and updated in the window (default 7 days), per category
+- the evidence tiers of new pages written since provenance was introduced
+- extraction runs per source, and the last failure with whether it has recovered
+- structural lint findings, with stale context listed separately: the count
+  and the oldest pages (default: not updated for 180 days)
+- totals, including active versus superseded decisions
+
+The skill turns the report into a short review with a proposed fix per finding
+and a numbered action list, and applies nothing until you pick. `install.py`
+installs the Claude command to `~/.claude/commands/vault-review.md` and the
+Codex skill to `~/.codex/skills/vault-review/`.
+
+```sh
+python3 ~/.logseq-memory/bin/logseq_memory_review.py --days 30
 ```
 
 ## Vault structure

@@ -42,6 +42,7 @@ from pathlib import Path
 
 import logseq_memory_shared as shared  # also switches HF offline when the model is cached
 import logseq_memory_lint as structure_lint
+import logseq_memory_review as review
 
 
 def _notify(title: str, message: str) -> None:
@@ -872,6 +873,26 @@ async def serve() -> None:
                 },
             ),
             types.Tool(
+                name="vault_review",
+                description=(
+                    "Report-only periodic review of the vault, no LLM, changes nothing: "
+                    "pages written and updated in the last `days`, their evidence tiers, "
+                    "extraction runs and failures, structural lint findings, the oldest "
+                    "stale context pages, and totals. Backs the vault-review skill."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "default": review.DEFAULT_DAYS,
+                                 "description": "Window size in days, ending today."},
+                        "stale_days": {"type": "integer", "default": review.DEFAULT_STALE_DAYS,
+                                       "description": "Context pages not updated for longer count as stale."},
+                        "limit": {"type": "integer", "default": review.DEFAULT_LIMIT,
+                                  "description": "Maximum findings and stale pages listed; counts are always complete."},
+                    },
+                },
+            ),
+            types.Tool(
                 name="write_codex_insight",
                 description=(
                     "Create one Codex-authored insight using the automatic Claude "
@@ -1062,6 +1083,17 @@ async def serve() -> None:
             )
             _notify("🔍 Logseq Vault", f"lint_structure — {sum(report['counts'].values())} findings")
             return [types.TextContent(type="text", text=structure_lint.format_report(report))]
+
+        elif name == "vault_review":
+            report = review.vault_review(
+                LOGSEQ_PAGES_DIR,
+                INDEX_PATH,
+                days=int(arguments.get("days", review.DEFAULT_DAYS)),
+                stale_days=int(arguments.get("stale_days", review.DEFAULT_STALE_DAYS)),
+                limit=int(arguments.get("limit", review.DEFAULT_LIMIT)),
+            )
+            _notify("🔍 Logseq Vault", "vault_review")
+            return [types.TextContent(type="text", text=review.format_review(report))]
 
         return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
 
