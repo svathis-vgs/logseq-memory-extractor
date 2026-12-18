@@ -386,6 +386,14 @@ race-safe guard.
 transcript, then a detached worker extracts new insights and persists them with
 Codex provenance.
 
+Detached Codex workers take a separate process lock so a batch of SessionEnd
+events runs one extraction at a time. A 300-second timeout gets one retry.
+After failure the marker retains metadata only. Another SessionEnd for the same
+task can rebuild the snapshot from its transcript. It can also resume a queued
+or running snapshot older than 15 minutes. A worker rechecks the processed
+marker after acquiring the lock. A task that never emits another SessionEnd
+may still need manual recovery. Check the session page before replaying it.
+
 ## Retrieval behaviour
 
 The `UserPromptSubmit` hook fires before every user message. It:

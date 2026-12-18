@@ -249,6 +249,38 @@ class CodexWorkerTests(TempEnvironment):
         marker = self.root / "state" / "processed" / "session-456.json"
         self.assertTrue(marker.exists())
 
+    def test_timeout_retry_and_failed_marker_recovery(self):
+        payload = {"session_id": "session-123", "transcript_path": str(self._write_transcript())}
+        root = self.root / "state"
+        with mock.patch.dict(os.environ, {"CODEX_LOGSEQ_SYNC": "1"}), mock.patch.object(
+            codex, "call_codex", side_effect=[codex.subprocess.TimeoutExpired("codex", 300),
+                codex.subprocess.TimeoutExpired("codex", 300), {"session_summary": "Recovered"}]
+        ) as worker:
+            self.assertEqual(codex.enqueue(payload), 1)
+            self.assertTrue((root / "failed/session-123.json").exists())
+            self.assertEqual(codex.enqueue(payload), 0)
+            self.assertFalse((root / "failed/session-123.json").exists())
+            self.assertEqual(codex.enqueue(payload), 0)
+            self.assertEqual(worker.call_count, 3)
+
+    def test_stale_running_snapshot_reclaimed_once(self):
+        payload = {"session_id": "session-123", "transcript_path": str(self._write_transcript())}
+        root = self.root / "state"
+        with mock.patch.object(codex.subprocess, "Popen"):
+            codex.enqueue(payload)
+        queue = root / "queue/session-123.json"
+        running = root / "running/session-123.json"
+        running.parent.mkdir()
+        queue.rename(running)
+        os.utime(running, (0, 0))
+        with mock.patch.dict(os.environ, {"CODEX_LOGSEQ_SYNC": "1"}), mock.patch.object(
+            codex, "call_codex", return_value={"session_summary": "Recovered"}
+        ) as worker:
+            self.assertEqual(codex.enqueue(payload), 0)
+            self.assertEqual(codex.process_job(queue), 0)
+            worker.assert_called_once()
+            self.assertFalse(running.exists())
+
     def test_worker_failure_retains_metadata_not_transcript(self):
         job_path = self.root / "state" / "queue" / "session-789.json"
         job_path.parent.mkdir(parents=True)

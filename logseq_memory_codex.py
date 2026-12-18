@@ -268,8 +268,19 @@ def enqueue(payload: dict) -> int:
         name: root / name / f"{safe_id}.json"
         for name in ("queue", "running", "processed", "failed")
     }
-    if any(path.exists() for path in paths.values()):
+    if paths["processed"].exists():
         return 0
+    # Failed markers contain no transcript. A later SessionEnd can reconstruct it.
+    # Re-dispatch abandoned snapshots without overwriting an active worker's data.
+    snapshot = next((paths[k] for k in ("running", "queue") if paths[k].exists()), None)
+    if snapshot is not None:
+        try:
+            age = datetime.now(timezone.utc).timestamp() - snapshot.stat().st_mtime
+        except FileNotFoundError:  # worker claimed or completed the snapshot
+            return 0
+        if age < 900:
+            return 0
+        return _dispatch(paths["queue"])
     cwd = str(payload.get("cwd") or parsed.cwd or os.getcwd())
     project = Path(cwd).name or "unknown"
     job = {
@@ -286,15 +297,21 @@ def enqueue(payload: dict) -> int:
     }
     _atomic_json(paths["queue"], job)
 
+    return _dispatch(paths["queue"])
+
+
+def _dispatch(queue_path: Path) -> int:
     if os.environ.get("CODEX_LOGSEQ_SYNC") == "1":
-        return process_job(paths["queue"])
+        return process_job(queue_path)
+    root = state_dir()
+    safe_id = queue_path.stem
     log_path = root / "logs" / f"{safe_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
         str(Path(__file__).resolve()),
         "process",
-        str(paths["queue"]),
+        str(queue_path),
     ]
     with log_path.open("ab") as log_handle:
         subprocess.Popen(
@@ -409,6 +426,13 @@ def _persist(job: dict, insights: dict) -> Path:
 
 
 def process_job(queue_path: Path) -> int:
+    # SessionEnd can fire for many tabs at once. Serialize only detached
+    # workers, never the hook or vault readers. OS releases the lock on exit.
+    with shared.vault_lock(state_dir() / "codex-worker.lock"):
+        return _process_job(queue_path)
+
+
+def _process_job(queue_path: Path) -> int:
     root = state_dir()
     running_path = root / "running" / queue_path.name
     processed_path = root / "processed" / queue_path.name
@@ -416,6 +440,8 @@ def process_job(queue_path: Path) -> int:
     running_path.parent.mkdir(parents=True, exist_ok=True)
     job: dict = {}
     try:
+        if processed_path.exists():
+            return 0
         if queue_path.exists():
             os.replace(queue_path, running_path)
         if not running_path.exists():
@@ -426,7 +452,11 @@ def process_job(queue_path: Path) -> int:
             str(model).strip() for model in models
         ):
             raise ValueError("job has no originating task models")
-        insights = call_codex(str(job.get("transcript", "")))
+        try:
+            insights = call_codex(str(job.get("transcript", "")))
+        except subprocess.TimeoutExpired:
+            shared.log_run("codex", "retry", f"session={queue_path.stem[:8]} timeout")
+            insights = call_codex(str(job.get("transcript", "")))
         session_path = _persist(job, insights)
         _atomic_json(
             processed_path,
@@ -437,6 +467,7 @@ def process_job(queue_path: Path) -> int:
                 "processed_at": datetime.now(timezone.utc).isoformat(),
             },
         )
+        failed_path.unlink(missing_ok=True)
         running_path.unlink(missing_ok=True)
         shared.log_run("codex", "ok", f"session={str(job.get('session_id', ''))[:8]} project={job.get('project')}")
         return 0
