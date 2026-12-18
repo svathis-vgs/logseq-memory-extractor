@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Claude Code memory extractor — writes structured insights to a Logseq vault.
-Configured as a Stop hook: fires when a Claude Code session ends.
+Claude Code Stop and SessionEnd hooks dispatch a background worker.
 
 Uses the local `claude` CLI (already authenticated via Claude Code Desktop) —
 no API key or extra dependencies required.
@@ -39,20 +39,12 @@ def find_transcript(transcript_path: str | None, project_dir: str, session_id: s
         return ""
 
     for jsonl in projects_dir.rglob("*.jsonl"):
-        if session_id and session_id in jsonl.stem:
+        if jsonl.stem == session_id:
             content = jsonl.read_text(errors="replace", encoding="utf-8")
             if content.strip():
                 return content
 
-    # Last resort: newest JSONL under the hashed project dir
-    safe = project_dir.replace("/", "-").lstrip("-")
-    for d in sorted(projects_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if d.is_dir():
-            for jsonl in sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
-                content = jsonl.read_text(errors="replace", encoding="utf-8")
-                if content.strip():
-                    return content
-
+    # Never substitute another session when the requested transcript is gone.
     return ""
 
 
@@ -289,37 +281,46 @@ def main() -> None:
 
 
 def _run() -> None:
-    payload = json.loads(sys.stdin.read() or "{}")
-    session_id = payload.get("session_id", "unknown")
-    project_dir = payload.get("cwd") or payload.get("project_dir") or os.getcwd()
-    transcript_path = payload.get("transcript_path")
+    if sys.argv[1:2] == ["--worker"]:
+        payload = json.loads(sys.argv[2])
+    else:
+        payload = json.loads(sys.stdin.read() or "{}")
+    session_id = payload.get("session_id")
+    if not session_id:
+        raise ValueError("missing Claude session_id")
+    if sys.argv[1:2] == ["--detach"]:
+        # SessionEnd has a short shutdown budget. Pass only lookup metadata,
+        # never transcript contents, tool inputs or the assistant response.
+        metadata = {k: payload[k] for k in (
+            "session_id", "cwd", "project_dir", "transcript_path", "hook_event_name"
+        ) if k in payload}
+        options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                   if os.name == "nt" else {"start_new_session": True})
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--worker", json.dumps(metadata)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True, **options,
+        )
+        return
 
-    transcript_raw = find_transcript(transcript_path, project_dir, session_id)
-    if not transcript_raw.strip():
-        sys.exit(0)
-
-    conversation_title = extract_conversation_title(transcript_raw)
-    models = extract_models(transcript_raw)
-
-    # Stop fires after every reply: extract only the part of the transcript not
-    # yet extracted, and only once enough of it has accumulated. A SessionEnd
-    # payload flushes whatever is left down to the old 200-character floor.
-    flush = payload.get("hook_event_name") == "SessionEnd"
-    claim = shared.claim_new_transcript(
-        session_id,
-        transcript_raw,
-        shared.FLUSH_MIN_CHARS if flush else None,
-        parse=parse_transcript,
-    )
-    if claim is None:
-        sys.exit(0)  # Too little new conversation since the last extraction
-    transcript_text, previous_offset, claimed_offset = claim
-
-    try:
-        _extract_and_write(session_id, project_dir, transcript_text, conversation_title, models)
-    except BaseException:
-        shared.release_transcript_claim(session_id, previous_offset, claimed_offset)
-        raise
+    # Read the file only after acquiring the lock: even out-of-order workers
+    # see the newest snapshot. No vault lock is held during the model call.
+    lock = shared.extraction_state_path().with_suffix(".worker.lock")
+    with shared.vault_lock(lock):
+        project_dir = payload.get("cwd") or payload.get("project_dir") or os.getcwd()
+        raw = find_transcript(payload.get("transcript_path"), project_dir, session_id)
+        if not raw.strip():
+            if payload.get("transcript_path") and not Path(payload["transcript_path"]).exists():
+                raise FileNotFoundError(f"missing transcript for session {session_id[:8]}")
+            return
+        flush = payload.get("hook_event_name") == "SessionEnd"
+        text = shared.pending_transcript(
+            session_id, raw, shared.FLUSH_MIN_CHARS if flush else None, parse=parse_transcript,
+        )
+        if text is None:
+            sys.exit(0)
+        _extract_and_write(session_id, project_dir, text, extract_conversation_title(raw),
+                           extract_models(raw), len(raw))
 
 
 def _extract_and_write(
@@ -328,9 +329,14 @@ def _extract_and_write(
     transcript_text: str,
     conversation_title: str,
     models: list[str],
+    offset: int,
 ) -> None:
     try:
-        insights = call_claude(transcript_text)
+        try:
+            insights = call_claude(transcript_text)
+        except subprocess.TimeoutExpired:
+            shared.log_run("claude", "retry", f"session={session_id[:8]} timeout")
+            insights = call_claude(transcript_text)
     except Exception as e:
         print(f"[logseq-memory] extraction failed: {e}", file=sys.stderr)
         shared.log_run("claude", "failed", f"session={session_id[:8]} {e}")
@@ -343,6 +349,12 @@ def _extract_and_write(
     session_title = f"Session {today} {session_short} — {project_name}"
 
     with shared.vault_lock():
+        # Follow-up messages may run from a different working directory.
+        # Link new insights to the title already on disk for this session.
+        page = (shared.memory_root(LOGSEQ_PAGES_DIR) / "sessions"
+                / today.replace("-", "_") / f"{session_slug}.md")
+        if page.exists():
+            session_title = shared.page_title(page)
         written_links = write_pages(
             insights,
             project_name,
@@ -363,6 +375,7 @@ def _extract_and_write(
         )
         update_index()
         write_digest()
+        shared.commit_transcript(session_id, offset)
 
     print(
         f"[logseq-memory] {len(written_links)} insight(s) → {shared.memory_root(LOGSEQ_PAGES_DIR)}/",

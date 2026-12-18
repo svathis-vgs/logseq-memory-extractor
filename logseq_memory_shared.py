@@ -1042,9 +1042,27 @@ def write_session(
         "",
         "- ## Insights",
     ] + [f"  - {link}" for link in written_links] + [""]
-    (sessions_dir / f"{session_slug}.md").write_text(
-        "\n".join(lines).lstrip("\n"), encoding="utf-8", newline="\n"
-    )
+    path = sessions_dir / f"{session_slug}.md"
+    content = "\n".join(lines).lstrip("\n")
+    if creator == "claude" and path.exists():
+        # A session can change working directory or model on the same day.
+        # Keep the original page identity, manual edits and recovery sections.
+        previous = path.read_text(encoding="utf-8")
+        existing = {line.strip() for line in previous.splitlines()}
+        additions = [f"  - {link}" for link in dict.fromkeys(written_links)
+                     if f"- {link}" not in existing]
+        if f"- {session_summary}" not in existing:
+            additions.insert(0, f"  - {session_summary}")
+        if not additions:
+            return
+        heading = f"- ## Follow-up ({project_name})"
+        content = previous.rstrip() + "\n\n" + "\n".join([heading, *additions]) + "\n"
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def write_digest(pages_dir: Path, today: date | None = None) -> None:
@@ -1270,58 +1288,31 @@ def _save_extraction_state(path: Path, state: dict) -> None:
     os.replace(tmp, path)
 
 
-def claim_new_transcript(
+def pending_transcript(
     session_id: str,
     raw: str,
     min_new_chars: int | None = None,
-    state_path: Path | None = None,
     parse: Callable[[str], str] | None = None,
-) -> tuple[str, int, int] | None:
-    """Reserve the not-yet-extracted part of a session transcript.
+) -> str | None:
+    """Read from the last successful write. Caller holds the Claude worker lock."""
+    state = _load_extraction_state(extraction_state_path())
+    entry = state.get(session_id)
+    previous = int(entry.get("offset", 0) or 0) if isinstance(entry, dict) else 0
+    if previous > len(raw):
+        previous = 0
+    minimum = MIN_NEW_TRANSCRIPT_CHARS if min_new_chars is None else min_new_chars
+    text = (parse or parse_transcript)(raw[previous:])
+    return text if len(text) >= max(minimum, FLUSH_MIN_CHARS) else None
 
-    Returns (parsed_new_text, previous_offset, new_offset), or None when the new
-    part is too short to be worth a run. The offset is saved before the slow
-    model call, so a second Stop hook for the same session cannot extract the
-    same part concurrently; call release_transcript_claim() if extraction then
-    fails. A transcript shorter than the stored offset (rewritten or replaced)
-    is treated as new from the start.
-    """
+
+def commit_transcript(session_id: str, offset: int) -> None:
+    """Checkpoint only after the vault writes succeed, under the worker lock."""
     from datetime import datetime
 
-    path = state_path or extraction_state_path()
-    minimum = MIN_NEW_TRANSCRIPT_CHARS if min_new_chars is None else min_new_chars
-    with vault_lock():
-        state = _load_extraction_state(path)
-        entry = state.get(session_id)
-        previous = int(entry.get("offset", 0) or 0) if isinstance(entry, dict) else 0
-        if previous > len(raw):
-            previous = 0
-        text = (parse or parse_transcript)(raw[previous:])
-        if len(text) < max(minimum, FLUSH_MIN_CHARS):
-            return None
-        state[session_id] = {
-            "offset": len(raw),
-            "updated": datetime.now().isoformat(timespec="seconds"),
-        }
-        _save_extraction_state(path, state)
-    return text, previous, len(raw)
-
-
-def release_transcript_claim(
-    session_id: str, previous: int, claimed: int, state_path: Path | None = None
-) -> None:
-    """Undo a claim after a failed extraction, unless a later run moved past it."""
-    path = state_path or extraction_state_path()
-    try:
-        with vault_lock():
-            state = _load_extraction_state(path)
-            entry = state.get(session_id)
-            if not isinstance(entry, dict) or int(entry.get("offset", -1)) != claimed:
-                return
-            if previous:
-                entry["offset"] = previous
-            else:
-                state.pop(session_id, None)
-            _save_extraction_state(path, state)
-    except OSError:
-        pass
+    path = extraction_state_path()
+    state = _load_extraction_state(path)
+    state[session_id] = {
+        "offset": offset,
+        "updated": datetime.now().isoformat(timespec="seconds"),
+    }
+    _save_extraction_state(path, state)

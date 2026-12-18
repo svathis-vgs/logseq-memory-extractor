@@ -6,7 +6,7 @@ contracts are reused by Codex and protected by regression tests.
 
 | Script | Hook | Role |
 |--------|------|------|
-| `logseq_memory_extractor.py` | Stop | Extracts insights from the session transcript and writes them as Logseq pages |
+| `logseq_memory_extractor.py` | Stop, SessionEnd | Extracts insights from the session transcript and writes them as Logseq pages |
 | `logseq_memory_index.py` | (one-time CLI) | Builds the semantic search index over the four insight categories (not sessions) |
 | `logseq_memory_retriever.py` | UserPromptSubmit | Retrieves the most relevant vault pages for each new prompt |
 | `logseq_memory_hot.py` | SessionStart | Injects a short hot note: your focus, recent sessions, latest active decisions |
@@ -18,8 +18,8 @@ contracts are reused by Codex and protected by regression tests.
 ## How it works
 
 ```
-Session ends
-  → Stop hook fires logseq_memory_extractor.py
+Claude finishes a response or the session ends
+  → Stop or SessionEnd dispatches logseq_memory_extractor.py in the background
     → Reads session transcript (JSONL)
     → Calls claude -p to extract structured insights
     → Writes one Logseq page per insight under pages/memory/
@@ -186,7 +186,13 @@ the local cache, and the scripts locate their install from `bin/`:
   "hooks": {
     "Stop": [
       {"matcher": "", "hooks": [{"type": "command", "command": "PY",
-        "args": ["/Users/YOU/.logseq-memory/bin/logseq_memory_extractor.py"]}]}
+        "args": ["/Users/YOU/.logseq-memory/bin/logseq_memory_extractor.py", "--detach"],
+        "timeout": 5}]}
+    ],
+    "SessionEnd": [
+      {"matcher": "", "hooks": [{"type": "command", "command": "PY",
+        "args": ["/Users/YOU/.logseq-memory/bin/logseq_memory_extractor.py", "--detach"],
+        "timeout": 5}]}
     ],
     "UserPromptSubmit": [
       {"matcher": "", "hooks": [{"type": "command", "command": "PY",
@@ -205,10 +211,10 @@ the local cache, and the scripts locate their install from `bin/`:
 On Windows `PY` is `%USERPROFILE%\.logseq-memory\venv\Scripts\python.exe` and the
 Desktop app's config is `%APPDATA%\Claude\claude_desktop_config.json`.
 
-The Stop hook entry has no explicit `timeout`, so Claude Code's default applies;
-the extractor itself gives `claude -p` up to 300 s. Transcripts under 200
-characters are skipped. A session page is written even when no insight is
-extracted, and the hook exits 1 if extraction fails.
+Both hooks have five seconds to launch a detached worker. The worker reads
+the transcript by path or exact session ID. It gives `claude -p` 300 seconds
+and retries once on timeout. A successful dispatch only means the worker
+started. Check `~/.logseq-memory/extractor.log` for the extraction result.
 
 MCP server (optional but recommended), under `"mcpServers"`. The reference
 install registers the same entry in both `~/.claude/settings.json` and the
@@ -434,7 +440,18 @@ These controls, mostly in `logseq_memory_shared.py`, keep the vault from growing
 
 **Extraction prompt** — instructs the extractor to only capture non-obvious, project-specific insights (max 5 per category per session). Empirically cuts the daily accumulation rate from ~330 to ~140 files/day.
 
-**Incremental extraction** — the Claude Stop hook fires after every reply, so without state each run re-extracted the same trailing 12,000-character window and wrote the same lesson several times. `~/.logseq-memory/extracted_sessions.json` now stores, per session, how much of the raw transcript has been extracted. A run sends only the new part, and only once its parsed conversation text reaches `LOGSEQ_MIN_NEW_CHARS` (default 4000); shorter runs exit silently and the new text accumulates. The offset is claimed before the model call and released if extraction fails, so a failed run (e.g. an expired `claude` login) is retried by the next Stop. A payload with `"hook_event_name": "SessionEnd"` flushes the remainder down to the 200-character floor. Trade-off: if no SessionEnd hook is registered, up to `LOGSEQ_MIN_NEW_CHARS` of the final exchanges of a session are never extracted. To re-extract a session from scratch, delete its entry from the state file.
+**Incremental extraction** — Stop runs after each response and waits for
+`LOGSEQ_MIN_NEW_CHARS` (default 4,000) characters of new conversation.
+SessionEnd flushes tails of at least 200 characters. The existing 12,000-character
+prompt limit applies to both. Shorter tails stay pending until more text arrives.
+
+A separate worker lock serializes Claude extractions. Workers read the latest
+transcript inside the lock and take the shared vault lock only for persistence.
+They advance `extracted_sessions.json` after writing the session, index and
+digest. If a worker dies, the OS releases its lock and the next hook for that
+session retries from the last successful position. Recovery requires the original
+transcript and another hook invocation. Interrupted writes can be replayed.
+Same-day follow-ups preserve the original summary, links and manual edits.
 
 **Extraction schema cap** — `extraction_schema()` declares `maxItems: 5` on each category array, enforced at the structured-output API level rather than left as a prompt instruction the model can silently exceed. Added after a single Stop hook extraction call produced 20 files in one category on an eventful session — the prompt asked for at most 5 but nothing stopped the model from returning more.
 
@@ -756,7 +773,7 @@ and cached in `~/.cache/torch/sentence_transformers/`.
 
 ### Recursion guard
 
-The Stop hook fires when **any** `claude` process exits — including the `claude -p`
+Both extraction hooks can run inside the `claude -p`
 subprocess the extractor spawns. Without a guard, this creates infinite recursion.
 The extractor sets `LOGSEQ_EXTRACTOR_RUNNING=1` in the subprocess environment, and
 both the extractor and retriever exit immediately when this variable is detected.

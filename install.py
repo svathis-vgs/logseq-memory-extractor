@@ -13,7 +13,7 @@ What it does (each step is idempotent, every edited file is backed up first):
    sentence-transformers, numpy and mcp, and caches the embedding model.
 3. Creates <vault>/memory/ and builds the semantic index.
 4. For each agent that is present (or forced with --claude / --codex):
-   - Claude Code: Stop + UserPromptSubmit + SessionStart hooks and the logseq-vault MCP
+   - Claude Code: Stop + SessionEnd + UserPromptSubmit + SessionStart hooks and the logseq-vault MCP
      server in ~/.claude/settings.json (plus the Claude Desktop config when
      the app is installed), and a managed instructions block in
      ~/.claude/CLAUDE.md.
@@ -237,12 +237,15 @@ class Installer:
         hooks = data.setdefault("hooks", {})
         # Exec form (command + args): no shell, so it behaves the same under
         # bash and PowerShell and survives spaces in the paths.
+        extraction = {
+            "type": "command",
+            "command": str(self.python),
+            "args": [str(self.bin / "logseq_memory_extractor.py"), "--detach"],
+            "timeout": 5,
+        }
         wanted = {
-            "Stop": {
-                "type": "command",
-                "command": str(self.python),
-                "args": [str(self.bin / "logseq_memory_extractor.py")],
-            },
+            "Stop": extraction,
+            "SessionEnd": extraction.copy(),
             "UserPromptSubmit": {
                 "type": "command",
                 "command": str(self.python),

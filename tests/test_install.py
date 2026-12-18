@@ -106,8 +106,10 @@ class InstallerTests(unittest.TestCase):
         # Exec form: no shell, no environment prefix.
         self.assertEqual(memory[0]["command"], str(self.home / ".logseq-memory" / "venv" / "bin" / "python"))
         self.assertEqual(
-            memory[0]["args"], [str(self.home / ".logseq-memory" / "bin" / "logseq_memory_extractor.py")]
+            memory[0]["args"], [str(self.home / ".logseq-memory" / "bin" / "logseq_memory_extractor.py"), "--detach"]
         )
+        self.assertEqual(data["hooks"]["SessionEnd"][0]["hooks"], memory)
+        self.assertEqual(memory[0]["timeout"], 5)
         self.assertIn("other", data["mcpServers"])
         self.assertEqual(
             data["mcpServers"]["logseq-vault"]["args"],
@@ -119,6 +121,15 @@ class InstallerTests(unittest.TestCase):
         backups = list((self.home / ".logseq-memory" / "backups").rglob("*settings.json"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].parent.parent.name, "backups")  # one flat file name
+
+    def test_session_end_preserves_unrelated_hooks(self):
+        other = {"hooks": [{"type": "command", "command": "status-hook"}]}
+        data = {"hooks": {"SessionEnd": [other]}}
+        for _ in range(2):
+            self.installer.claude_settings(data)
+            self.assertEqual(len(data["hooks"]["SessionEnd"]), 2)
+        self.installer.claude_settings(data, remove=True)
+        self.assertEqual(data["hooks"], {"SessionEnd": [other]})
 
     def test_claude_without_sandbox_config_gets_no_sandbox_block(self):
         self.installer.install_claude(desktop=False)

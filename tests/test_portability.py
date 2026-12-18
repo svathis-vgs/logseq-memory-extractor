@@ -245,12 +245,12 @@ class ExtractorRunLogTests(unittest.TestCase):
 
     def test_unexpected_error_is_logged_and_reraised(self):
         with mock.patch.object(self.extractor, "find_transcript", side_effect=KeyError("boom")), \
-                mock.patch("sys.stdin", mock.Mock(read=lambda: "{}")):
+                mock.patch("sys.stdin", mock.Mock(read=lambda: '{"session_id":"abc"}')):
             with self.assertRaises(KeyError):
                 self.extractor.main()
         self.assertRegex(self.log(), r"claude error KeyError: 'boom' \(at \S+\.py:\d+\)")
 
-    def test_failed_extraction_releases_the_claim(self):
+    def test_failed_extraction_does_not_checkpoint(self):
         failed = mock.Mock(returncode=1, stderr="", stdout="")
         with mock.patch.object(self.extractor, "find_transcript", return_value="x" * 10), \
                 mock.patch.object(self.extractor, "parse_transcript", return_value="y" * 5000), \
@@ -258,8 +258,7 @@ class ExtractorRunLogTests(unittest.TestCase):
                 mock.patch("sys.stdin", mock.Mock(read=lambda: '{"session_id": "abcdef123"}')):
             with self.assertRaises(SystemExit):
                 self.extractor.main()
-        state = json.loads((self.home / "extracted_sessions.json").read_text(encoding="utf-8"))
-        self.assertNotIn("abcdef123", state)
+        self.assertFalse((self.home / "extracted_sessions.json").exists())
 
 
 class IncrementalExtractionTests(unittest.TestCase):
@@ -274,41 +273,37 @@ class IncrementalExtractionTests(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
-    def claim(self, raw, minimum=100):
-        return shared.claim_new_transcript("s1", raw, minimum, parse=lambda text: text)
+    def pending(self, raw, minimum=100):
+        return shared.pending_transcript("s1", raw, minimum, parse=lambda text: text)
 
-    def test_only_new_text_is_claimed_once_enough_accumulates(self):
-        self.assertEqual(self.claim("a" * 300), ("a" * 300, 0, 300))
-        self.assertIsNone(self.claim("a" * 300))  # nothing new
-        self.assertIsNone(self.claim("a" * 300 + "b" * 50))  # below the minimum
-        self.assertEqual(self.claim("a" * 300 + "b" * 250), ("b" * 250, 300, 550))
+    def test_only_new_text_is_pending_once_enough_accumulates(self):
+        self.assertEqual(self.pending("a" * 300), "a" * 300)
+        shared.commit_transcript("s1", 300)
+        self.assertIsNone(self.pending("a" * 300))
+        self.assertIsNone(self.pending("a" * 300 + "b" * 50))
+        self.assertEqual(self.pending("a" * 300 + "b" * 250), "b" * 250)
 
     def test_minimum_never_drops_below_the_flush_floor(self):
-        self.assertIsNone(self.claim("a" * 150, minimum=0))
-        self.assertIsNotNone(self.claim("a" * 250, minimum=0))
+        self.assertIsNone(self.pending("a" * 150, minimum=0))
+        self.assertIsNotNone(self.pending("a" * 250, minimum=0))
 
     def test_shorter_transcript_restarts_from_zero(self):
-        self.claim("a" * 600)
-        self.assertEqual(self.claim("c" * 300), ("c" * 300, 0, 300))
+        shared.commit_transcript("s1", 600)
+        self.assertEqual(self.pending("c" * 300), "c" * 300)
 
-    def test_release_restores_previous_offset_only_if_unchanged(self):
-        self.claim("a" * 300)
-        _, previous, claimed = self.claim("a" * 600)
-        shared.release_transcript_claim("s1", previous, claimed)
-        self.assertEqual(json.loads(self.state.read_text())["s1"]["offset"], 300)
-        _, previous, claimed = self.claim("a" * 600)
-        self.claim("a" * 900)  # a later run moved past the claim
-        shared.release_transcript_claim("s1", previous, claimed)
-        self.assertEqual(json.loads(self.state.read_text())["s1"]["offset"], 900)
+    def test_interruption_before_first_write_has_no_checkpoint(self):
+        self.pending("a" * 300)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.pending("a" * 300), "a" * 300)
 
-    def test_release_of_first_claim_forgets_the_session(self):
-        _, previous, claimed = self.claim("a" * 300)
-        shared.release_transcript_claim("s1", previous, claimed)
-        self.assertNotIn("s1", json.loads(self.state.read_text()))
+    def test_interruption_preserves_last_successful_position(self):
+        shared.commit_transcript("s1", 300)
+        self.pending("a" * 600)
+        self.assertEqual(self.pending("a" * 900), "a" * 600)
 
     def test_corrupt_state_file_is_treated_as_empty(self):
         self.state.write_text("{not json", encoding="utf-8")
-        self.assertEqual(self.claim("a" * 300)[1], 0)
+        self.assertEqual(self.pending("a" * 300), "a" * 300)
 
 
 if __name__ == "__main__":
