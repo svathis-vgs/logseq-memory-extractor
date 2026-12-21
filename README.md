@@ -76,7 +76,7 @@ the shared scripts.
 ├── config.json           ← {"pages_dir": ...} written by the installer
 ├── vault_index.npz       ← shared semantic index
 ├── vault_index.lock      ← shared write lock
-├── extractor.log         ← one line per Claude/Codex extraction run (ok / failed / error)
+├── extractor.log         ← one line per Claude/Codex extraction run (ok / warning / failed / error)
 ├── backups/<timestamp>/  ← copies of config files the installer edited
 └── retriever_disabled    ← optional: create to pause prompt retrieval
 ```
@@ -765,7 +765,10 @@ retriever now reads the tail of `extractor.log` and, for each source (`claude`,
 `codex`) whose most recent run is `failed` or `error`, prints a one-line warning
 with the failure count, first failure time and last error ahead of any vault
 matches. It is shown even when retrieval is disabled or finds nothing, and
-clears as soon as that source logs a later `ok`.
+clears as soon as that source logs a later `ok`. If a Claude transcript disappears
+after a successful checkpoint, the worker logs a warning because final changes
+may be missing. Warnings neither trigger nor clear failure notices. A missing
+transcript without a checkpoint still triggers an error.
 
 The retriever uses `sentence-transformers` entirely locally — no network calls at
 query time. The model is downloaded once on first use (~22 MB from HuggingFace)

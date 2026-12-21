@@ -184,12 +184,23 @@ def extraction_failure_notice(tail_bytes: int = 64 * 1024) -> str:
 
     # source -> [consecutive trailing failures, first failure time, last message]
     failing: dict[str, list] = {}
+    last_claude_ok = None
     for line in lines:
         parts = line.split(" ", 3)
         if len(parts) < 3:
             continue
         stamp, source, status = parts[0], parts[1], parts[2]
         message = parts[3] if len(parts) > 3 else ""
+        # Older workers logged a missing follow-up as an error even after
+        # successfully saving the same session. Leave the audit log intact.
+        if source == "claude":
+            if status == "error" and last_claude_ok and message.startswith(
+                f"FileNotFoundError: missing transcript for session {last_claude_ok} (at "
+            ):
+                continue
+            last_claude_ok = None
+            if status == "ok" and message.startswith("session="):
+                last_claude_ok = message.partition(" ")[0].removeprefix("session=")
         if status == "ok":
             failing.pop(source, None)
         elif status in ("failed", "error"):
@@ -200,9 +211,9 @@ def extraction_failure_notice(tail_bytes: int = 64 * 1024) -> str:
     for source, (count, since, message) in sorted(failing.items()):
         runs = "run has" if count == 1 else f"{count} runs have"
         notices.append(
-            f"⚠️ Vault extraction is failing: the last {runs} failed for {source} "
+            f"⚠️ Vault extraction: the last {runs} failed for {source} "
             f"since {since.replace('T', ' ')}. Last error: {message[:240]}. "
-            f"New sessions are not being saved; tell the user and check {run_log_path()}."
+            f"Some content may be unsaved. Check {run_log_path()}."
         )
     return "\n".join(notices)
 
@@ -1288,6 +1299,11 @@ def _save_extraction_state(path: Path, state: dict) -> None:
     os.replace(tmp, path)
 
 
+def checkpoint_offset(session_id: str) -> int:
+    entry = _load_extraction_state(extraction_state_path()).get(session_id)
+    return int(entry.get("offset", 0) or 0) if isinstance(entry, dict) else 0
+
+
 def pending_transcript(
     session_id: str,
     raw: str,
@@ -1295,9 +1311,7 @@ def pending_transcript(
     parse: Callable[[str], str] | None = None,
 ) -> str | None:
     """Read from the last successful write. Caller holds the Claude worker lock."""
-    state = _load_extraction_state(extraction_state_path())
-    entry = state.get(session_id)
-    previous = int(entry.get("offset", 0) or 0) if isinstance(entry, dict) else 0
+    previous = checkpoint_offset(session_id)
     if previous > len(raw):
         previous = 0
     minimum = MIN_NEW_TRANSCRIPT_CHARS if min_new_chars is None else min_new_chars

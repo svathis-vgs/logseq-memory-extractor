@@ -30,8 +30,11 @@ EXTRACTION_PROMPT = shared.extraction_prompt("Claude Code")
 
 def find_transcript(transcript_path: str | None, project_dir: str, session_id: str) -> str:
     # Prefer explicit path from Stop hook payload
-    if transcript_path and Path(transcript_path).exists():
-        return Path(transcript_path).read_text(errors="replace", encoding="utf-8")
+    if transcript_path:
+        try:
+            return Path(transcript_path).read_text(errors="replace", encoding="utf-8")
+        except FileNotFoundError:
+            pass
 
     # Fall back: search ~/.claude/projects/ for a JSONL matching session_id
     projects_dir = Path("~/.claude/projects").expanduser()
@@ -40,7 +43,10 @@ def find_transcript(transcript_path: str | None, project_dir: str, session_id: s
 
     for jsonl in projects_dir.rglob("*.jsonl"):
         if jsonl.stem == session_id:
-            content = jsonl.read_text(errors="replace", encoding="utf-8")
+            try:
+                content = jsonl.read_text(errors="replace", encoding="utf-8")
+            except FileNotFoundError:
+                continue
             if content.strip():
                 return content
 
@@ -311,7 +317,12 @@ def _run() -> None:
         raw = find_transcript(payload.get("transcript_path"), project_dir, session_id)
         if not raw.strip():
             if payload.get("transcript_path") and not Path(payload["transcript_path"]).exists():
-                raise FileNotFoundError(f"missing transcript for session {session_id[:8]}")
+                if shared.checkpoint_offset(session_id) > 0:
+                    shared.log_run("claude", "warning",
+                                   f"session={session_id[:8]} transcript missing after checkpoint; "
+                                   "final changes may be unsaved")
+                    return
+                raise FileNotFoundError(f"missing transcript for session {session_id[:8]} without checkpoint")
             return
         flush = payload.get("hook_event_name") == "SessionEnd"
         text = shared.pending_transcript(

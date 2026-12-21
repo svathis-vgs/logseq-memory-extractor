@@ -140,6 +140,39 @@ e.main()
                     extractor.main()
             spawn.assert_called_once()
 
+    def test_missing_after_checkpoint_warns_without_advancing_or_retrying(self):
+        shared.commit_transcript(self.payload["session_id"], 100)
+        before = self.state.read_bytes()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}), \
+                mock.patch.object(extractor, "call_claude") as model:
+            self.run_hook("SessionEnd")
+            model.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertIn("claude warning session=example-", shared.run_log_path().read_text())
+        self.assertEqual(shared.extraction_failure_notice(), "")
+
+    def test_missing_without_exact_checkpoint_still_alerts(self):
+        shared.commit_transcript("example-other", 100)
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}):
+            with self.assertRaises(FileNotFoundError):
+                self.run_hook("SessionEnd")
+        notice = shared.extraction_failure_notice()
+        self.assertIn("missing transcript for session example-", notice)
+        self.assertNotIn("New sessions are not being saved", notice)
+
+    def test_legacy_missing_follow_up_only_ignored_after_matching_success(self):
+        shared.log_run("claude", "ok", "session=example- insights=7")
+        shared.log_run("codex", "failed", "timeout")
+        shared.log_run("claude", "error", "FileNotFoundError: missing transcript for session "
+                       "example- (at logseq_memory_extractor.py:314)")
+        notice = shared.extraction_failure_notice()
+        self.assertIn("codex", notice)
+        self.assertNotIn("claude", notice)
+        shared.log_run("claude", "error", "FileNotFoundError: missing transcript for session "
+                       "other-id (at logseq_memory_extractor.py:314)")
+        shared.log_run("claude", "warning", "session=example- transcript missing after checkpoint")
+        self.assertIn("other-id", shared.extraction_failure_notice())
+
     def test_missing_transcript_never_substitutes_another_session(self):
         project = self.root / ".claude/projects/example"
         project.mkdir(parents=True)
